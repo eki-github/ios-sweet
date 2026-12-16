@@ -1,0 +1,76 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index fd06e3e..90dab54 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -40,6 +40,63 @@ sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+ 	return (int32_t)x0;
+ }
+ 
++/*
++ * 0250: power off and restart. iOS ends a shutdown in PEHaltRestart(), which reaches
++ * IOPlatformExpert::haltRestart() and then PE_halt_restart, a hook Apple's platform
++ * kext fills. Nothing set it on sweet, so "slide to power off" left the phone hung
++ * with the screen dark and "Restart" never came back. PSCI 0.2 SYSTEM_OFF/RESET
++ * (SMC, as CPU_ON above) hands both to the firmware; SYSTEM_RESET is what the iOS 26
++ * branch's sweet_reboot.c uses on this phone. Panic restarts are left alone so the
++ * panic screen stays readable. sweethalt=0 restores the old behaviour.
++ */
++extern "C" int (*PE_halt_restart)(unsigned int type);
++
++static void
++sweet_psci_system(uint32_t function)
++{
++	register uint64_t x0 __asm__("x0") = function;
++	register uint64_t x1 __asm__("x1") = 0;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	kprintf("SWEET HALT: PSCI 0x%x returned %d\n", function, (int32_t)x0);
++}
++
++static int
++sweet_halt_restart(unsigned int type)
++{
++	switch (type) {
++	case 0:         /* kPEHaltCPU */
++	case 3:         /* kPEUPSDelayHaltCPU */
++		kprintf("SWEET HALT: power off (PSCI SYSTEM_OFF)\n");
++		sweet_psci_system(0x84000008U);
++		break;
++	case 1:         /* kPERestartCPU */
++		kprintf("SWEET HALT: restart (PSCI SYSTEM_RESET)\n");
++		sweet_psci_system(0x84000009U);
++		break;
++	default:
++		return -1;
++	}
++	/* The firmware did not take the call: do not return into a half-stopped system. */
++	for (;;) {
++		__asm__ volatile("wfi");
++	}
++}
++
++static void
++sweet_halt_install(void)
++{
++	int on = 1;
++	PE_parse_boot_argn("sweethalt", &on, sizeof(on));
++	if (on) {
++		PE_halt_restart = sweet_halt_restart;
++	}
++	IOLog("SWEET HALT: power off/restart through PSCI %s (sweethalt=0 disables)\n", on ? "on" : "off");
++}
++
+ class SweetCPU : public IOCPU {
+ 	OSDeclareDefaultStructors(SweetCPU);
+ 	const OSSymbol *cpuName = NULL;
+@@ -319,6 +376,7 @@ sweet_cpufreq_start(const ml_topology_info_t *topology)
+ void
+ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ {
++	sweet_halt_install();
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	uint32_t requested = 1;
+ 	PE_parse_boot_argn("cpus", &requested, sizeof(requested));
