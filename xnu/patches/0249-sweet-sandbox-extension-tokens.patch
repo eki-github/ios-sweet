@@ -1,0 +1,123 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index abda82a..bfa8b2e 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -287,8 +287,104 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+  */
+ static uint64_t sweet_sandbox_seen;
+ 
++/*
++ * 0249: sandbox extension tokens. tccd must issue an extension before it grants a
++ * TCC service (assetsd: "Failed to issue Sandbox Extension for kTCCServicePhotos"
++ * -> "assetsd requires TCCPhotosService access" -> abort, so Photos never opens).
++ * Nothing is sandboxed here, so a token only has to exist. Layouts from iOS 16.7
++ * libsystem_sandbox: __sandbox_extension_issue passes { class, type, data, flags,
++ * token buffer (2048 bytes, malloc'd by the caller), pid, extra } with op 5;
++ * sandbox_extension_consume passes { token, strlen + 1, &handle } with op 6 and
++ * returns the handle. sweetsbxext=0 restores the old ENOENT answers.
++ */
++struct sweet_sbx_issue_args {
++	user_addr_t     ext_class;
++	uint64_t        type;
++	user_addr_t     data;
++	uint64_t        flags;
++	user_addr_t     token;
++	int64_t         pid;
++	uint64_t        extra;
++};
++
++struct sweet_sbx_consume_args {
++	user_addr_t     token;
++	uint64_t        token_len;
++	user_addr_t     handle;
++};
++
++static int sweet_sandbox_ext_on = -1;
++static uint64_t sweet_sandbox_handles;
++static uint32_t sweet_sandbox_issued;
++
++static bool
++sweet_sandbox_ext_enabled(void)
++{
++	if (sweet_sandbox_ext_on < 0) {
++		int on = 1;
++		PE_parse_boot_argn("sweetsbxext", &on, sizeof(on));
++		sweet_sandbox_ext_on = on != 0;
++		printf("SWEET Sandbox: extension tokens %s (sweetsbxext=0 disables)\n", on ? "issued" : "refused");
++	}
++	return sweet_sandbox_ext_on != 0;
++}
++
++static int
++sweet_sandbox_extension_issue(struct proc *p, user_addr_t arg)
++{
++	struct sweet_sbx_issue_args a;
++	char cls[96];
++	char tok[256];
++	size_t done = 0;
++
++	if (!sweet_sandbox_ext_enabled()) {
++		return ENOENT;
++	}
++	if (arg == 0 || copyin(arg, &a, sizeof(a)) != 0) {
++		return EFAULT;
++	}
++	if (a.token == 0) {
++		return EINVAL;
++	}
++	if (a.ext_class == 0 || copyinstr(a.ext_class, cls, sizeof(cls), &done) != 0) {
++		snprintf(cls, sizeof(cls), "%s", "com.apple.sweet");
++	}
++	int len = snprintf(tok, sizeof(tok),
++	    "0000000000000000000000000000000000000000000000000000000000000000;00;00000000;00000000;00000000;"
++	    "0000000000000000;%s;01;00000000;0000000000000000;/", cls);
++	if (len < 0 || len >= (int)sizeof(tok)) {
++		len = (int)sizeof(tok) - 1;
++	}
++	int error = copyout(tok, a.token, (size_t)len + 1);
++	uint32_t n = __atomic_add_fetch(&sweet_sandbox_issued, 1, __ATOMIC_RELAXED);
++	if (n <= 16) {
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("SWEET Sandbox: %s issued extension %s (type %llu) -> %d\n", name, cls, a.type, error);
++	}
++	return error;
++}
++
+ static int
+-sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++sweet_sandbox_extension_consume(user_addr_t arg)
++{
++	struct sweet_sbx_consume_args a;
++
++	if (!sweet_sandbox_ext_enabled()) {
++		return ENOENT;
++	}
++	if (arg == 0 || copyin(arg, &a, sizeof(a)) != 0) {
++		return EFAULT;
++	}
++	int64_t h = (int64_t)__atomic_add_fetch(&sweet_sandbox_handles, 1, __ATOMIC_RELAXED);
++	if (a.handle != 0 && copyout(&h, a.handle, sizeof(h)) != 0) {
++		return EFAULT;
++	}
++	return 0;
++}
++
++static int
++sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
+ 		sweet_sandbox_seen |= 1ULL << call;
+@@ -297,9 +393,11 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
+-	case 4:         /* container path (audit token / pid) */
+ 	case 5:         /* extension issue */
++		return sweet_sandbox_extension_issue(p, arg);
+ 	case 6:         /* extension consume */
++		return sweet_sandbox_extension_consume(arg);
++	case 4:         /* container path (audit token / pid) */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
